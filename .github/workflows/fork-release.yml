@@ -125,7 +125,7 @@ jobs:
       clerk_cli_oauth_client_id: ${{ needs.build_bundle.outputs.clerk_cli_oauth_client_id }}
       relay_url: ${{ needs.build_bundle.outputs.relay_url }}
       label: macOS arm64
-      runner: macos-15
+      runner: macos-26
       platform: mac
       target: dmg
       arch: arm64
