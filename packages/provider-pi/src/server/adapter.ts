@@ -11,6 +11,8 @@ import {
   type ChatAttachment,
   type ModelSelection,
   type OrchestrationV2ExecutionNode,
+  type OrchestrationV2PlanArtifact,
+  type OrchestrationV2PlanStep,
   type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2ProviderFailure,
   type OrchestrationV2ProviderRef,
@@ -22,10 +24,12 @@ import {
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
   type OrchestrationV2UserInputQuestion,
+  type PlanId,
   type ProviderApprovalDecision,
   type ProviderInstanceId,
   type MessageId,
   type OrchestrationV2ProviderTurnTokenUsage,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { PiSettings } from "../settings.ts";
 import * as Cause from "effect/Cause";
@@ -63,7 +67,15 @@ import {
   makeProviderFailure,
   makeProviderRetryTurnItem,
 } from "@t3tools/provider-core/server/failure";
+import {
+  makeSubagentChildThread,
+  subagentThreadTitle,
+} from "@t3tools/provider-core/server/subagentProjection";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
+import {
+  startPiSubagentTranscriptTailer,
+  type PiSubagentTranscriptTailer,
+} from "./subagentTranscript.ts";
 import {
   findReportedPiModel,
   makePiRpcConnection,
@@ -93,6 +105,11 @@ const PI_INHERIT_MODEL_SLUG = "default";
 const STREAM_FLUSH_MS = 50;
 const PI_REQUEST_TIMEOUT_MS = 15_000;
 const PI_SUBAGENT_ASYNC_PREFIX = "PI_SUBAGENT_ASYNC_JSON:";
+const PI_T3_SUBAGENTS_WIDGET = "t3-subagents";
+const PI_T3_SUBAGENTS_PREFIX = "T3_SUBAGENTS_JSON:";
+const PI_T3_TODO_WIDGET = "t3-todo";
+const PI_T3_TODO_PREFIXES = ["T3_TODO_JSON:", "PI_TODO_JSON:"] as const;
+const MAX_SETTLED_ASYNC_RUNS = 256;
 const decodePiJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 const PI_SESSION_TIMEOUT_MS = 60_000;
 /** pi refreshes an idle prompt cache only while it runs: first after 270 s, then for up to 30 minutes. */
@@ -636,13 +653,35 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       // FIFO per prefix: the extension asks each follow-up right after its own select is answered.
       const customAnswerFollowUps = new Map<string, string[]>();
       const sessionApprovals = new Set<string>();
-      // Async pi-subagents runs launched in this session, by async id, until they settle.
+      // Async subagent runs launched in this session, by async id, until they settle.
       const piAsyncRuns = new Map<
         string,
         {
           readonly turn: ActivePiTurn;
           readonly toolCallId: string;
+          readonly source: "subagent-async" | "t3-subagents";
+          readonly allowPendingSessionFile: boolean;
           readonly emitted: Map<string, string>;
+          readonly activeChildren: Map<
+            string,
+            { readonly agent: string; readonly task: string; readonly model: string | null }
+          >;
+        }
+      >();
+      const settledAsyncRunIds = new Set<string>();
+      const subagentChildThreads = new Map<
+        string,
+        {
+          readonly childThreadId: ThreadId;
+          readonly tailer: PiSubagentTranscriptTailer;
+        }
+      >();
+      const todoPlanIds = new Map<string, PlanId>();
+      const latestTodoPlans = new Map<
+        ThreadId,
+        {
+          readonly plan: OrchestrationV2PlanArtifact;
+          readonly signature: string;
         }
       >();
       // The launch snapshot arrives before the tool result that names its run.
@@ -1561,12 +1600,23 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                   : "running",
             progress: !finished && outputText.length > 0 ? outputText.slice(0, 200) : undefined,
             result: finished && outputText.length > 0 ? outputText.slice(0, 10_000) : null,
+            sessionFile: recordString(result, "sessionFile"),
           });
         }
         // Async launches return no results; their members arrive in the subagent-async widget.
         const asyncId = recordString(details, "asyncId");
         if (!emitted && asyncId !== undefined && !piAsyncRuns.has(asyncId)) {
-          const tracked = { turn, toolCallId, emitted: new Map<string, string>() };
+          const tracked = {
+            turn,
+            toolCallId,
+            source: "subagent-async" as const,
+            allowPendingSessionFile: false,
+            emitted: new Map<string, string>(),
+            activeChildren: new Map<
+              string,
+              { readonly agent: string; readonly task: string; readonly model: string | null }
+            >(),
+          };
           piAsyncRuns.set(asyncId, tracked);
           // Keeps the run ingesting after the coordinator's turn ends, until the run settles.
           yield* emit({
@@ -1580,6 +1630,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         }
       });
 
+      const isAsyncSubagentActive = (status: OrchestrationV2Subagent["status"]): boolean =>
+        status === "running" || status === "pending" || status === "waiting";
+
       const emitSubagent = Effect.fnUntraced(function* (
         turn: ActivePiTurn,
         toolCallId: string,
@@ -1591,6 +1644,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           readonly status: OrchestrationV2Subagent["status"];
           readonly progress?: string | undefined;
           readonly result: string | null;
+          readonly sessionFile?: string | undefined;
+          readonly allowPendingSessionFile?: boolean | undefined;
         },
       ) {
         const emittedAt = yield* DateTime.now;
@@ -1599,15 +1654,83 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           nativeItemId: toolCallId,
         });
         const nativeTaskId = `${toolCallId}:subagent:${taskKey}`;
+        const childThreadKey = `${turn.turnInput.threadId}:${nativeTaskId}`;
         const subagentId = idAllocator.derive.nodeFromProviderItem({
           driver: PI_PROVIDER,
           nativeItemId: nativeTaskId,
         });
         const startedAt = turn.toolStartedAt.get(nativeTaskId) ?? emittedAt;
         turn.toolStartedAt.set(nativeTaskId, startedAt);
-        const finished =
-          task.status !== "running" && task.status !== "pending" && task.status !== "waiting";
+        const finished = !isAsyncSubagentActive(task.status);
         const progress = task.progress === undefined ? {} : { progress: task.progress };
+        let childEntry = subagentChildThreads.get(childThreadKey);
+        const trimmedSessionFile = task.sessionFile?.trim();
+        const candidateSessionFile =
+          trimmedSessionFile !== undefined &&
+          trimmedSessionFile.length > 0 &&
+          trimmedSessionFile.endsWith(".jsonl")
+            ? trimmedSessionFile
+            : undefined;
+        // RunExecutionService only adopts app_thread.created while the root turn is still active.
+        const canCreateChildThread = threadState?.activeTurn === turn;
+        if (
+          childEntry === undefined &&
+          candidateSessionFile !== undefined &&
+          canCreateChildThread
+        ) {
+          const stat = yield* fileSystem
+            .stat(candidateSessionFile)
+            .pipe(Effect.orElseSucceed(() => undefined));
+          const readable =
+            stat !== undefined ? stat.type === "File" : task.allowPendingSessionFile === true;
+          if (readable) {
+            const childThreadId = idAllocator.derive.subagentThread({
+              driver: PI_PROVIDER,
+              nativeThreadId: childThreadKey,
+              providerInstanceId: options.instanceId,
+            });
+            const childModelSelection =
+              task.model !== null && task.model.trim().length > 0
+                ? { ...turn.turnInput.modelSelection, model: task.model }
+                : turn.turnInput.modelSelection;
+            const childThread = makeSubagentChildThread({
+              parentThread: turn.turnInput.appThread,
+              childThreadId,
+              parentNodeId: subagentId,
+              activeProviderThreadId: null,
+              providerInstanceId: options.instanceId,
+              modelSelection: childModelSelection,
+              title: subagentThreadTitle({
+                parentTitle: turn.turnInput.appThread.title,
+                title: task.agent,
+                prompt: task.task,
+                ordinal: subagentChildThreads.size + 1,
+              }),
+              now: startedAt,
+              createdBy: "agent",
+              creationSource: "provider",
+            });
+            yield* emit({
+              type: "app_thread.created",
+              driver: PI_PROVIDER,
+              appThread: childThread,
+            });
+            const tailer = yield* startPiSubagentTranscriptTailer({
+              driver: PI_PROVIDER,
+              sessionFile: candidateSessionFile,
+              childThreadId,
+              parentThreadId: turn.turnInput.threadId,
+              rootNodeId: subagentId,
+              idAllocator,
+              fileSystem,
+              scope,
+              emit,
+            });
+            childEntry = { childThreadId, tailer };
+            subagentChildThreads.set(childThreadKey, childEntry);
+          }
+        }
+        const childThreadId = childEntry?.childThreadId ?? null;
         yield* emit({
           type: "subagent.updated",
           driver: PI_PROVIDER,
@@ -1621,7 +1744,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             driver: PI_PROVIDER,
             providerInstanceId: options.instanceId,
             providerThreadId: turn.turnInput.providerThread.id,
-            childThreadId: null,
+            childThreadId,
             nativeTaskRef: providerRef(nativeTaskId),
             prompt: task.task,
             title: task.agent,
@@ -1647,49 +1770,57 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             origin: "provider_native",
             driver: PI_PROVIDER,
             providerInstanceId: options.instanceId,
-            childThreadId: null,
+            childThreadId,
             prompt: task.task,
             ...progress,
             result: task.result,
           },
         });
+        if (finished && childEntry !== undefined) {
+          yield* childEntry.tailer.drainAndStop(
+            task.status === "interrupted"
+              ? "interrupted"
+              : task.status === "failed"
+                ? "failed"
+                : "completed",
+          );
+        }
       });
 
-      const updateAsyncRun = Effect.fnUntraced(function* (
+      const rememberSettledAsyncRun = (runId: string) => {
+        if (settledAsyncRunIds.size >= MAX_SETTLED_ASYNC_RUNS) {
+          const oldest = settledAsyncRunIds.values().next().value;
+          if (oldest !== undefined) settledAsyncRunIds.delete(oldest);
+        }
+        settledAsyncRunIds.add(runId);
+      };
+
+      const finishTrackedAsyncRun = Effect.fnUntraced(function* (
         runId: string,
         tracked: {
           readonly turn: ActivePiTurn;
           readonly toolCallId: string;
-          readonly emitted: Map<string, string>;
+          readonly activeChildren: Map<
+            string,
+            { readonly agent: string; readonly task: string; readonly model: string | null }
+          >;
         },
-        run: unknown,
+        terminalStatus: "completed" | "failed" | "interrupted",
       ) {
-        const children = recordField(run, "children");
-        let childrenSettled = true;
-        for (const child of Array.isArray(children) ? children : []) {
-          const id = recordString(child, "id");
-          const agent = recordString(child, "agent");
-          const status = piAsyncSubagentStatus(recordString(child, "state"));
-          if (recordString(child, "kind") !== "step" || id === undefined) continue;
-          if (agent === undefined || status === undefined) continue;
-          if (status === "running" || status === "pending") childrenSettled = false;
-          const model = recordString(child, "model") ?? null;
-          const key = `${status}:${model}`;
-          if (tracked.emitted.get(id) === key) continue;
-          tracked.emitted.set(id, key);
-          yield* emitSubagent(tracked.turn, tracked.toolCallId, id, {
-            agent,
-            task: "",
-            model,
-            status,
+        rememberSettledAsyncRun(runId);
+        const remaining = [...tracked.activeChildren.entries()];
+        tracked.activeChildren.clear();
+        for (const [childId, meta] of remaining) {
+          yield* emitSubagent(tracked.turn, tracked.toolCallId, childId, {
+            agent: meta.agent,
+            task: meta.task,
+            model: meta.model,
+            status: terminalStatus,
             result: null,
           });
         }
-        const runStatus = piAsyncSubagentStatus(recordString(run, "state"));
-        if (runStatus === undefined || runStatus === "running" || runStatus === "pending") return;
-        // pi-subagents can settle the run one snapshot before its last step.
-        if (!childrenSettled) return;
-        piAsyncRuns.delete(runId);
+        const wasTracked = piAsyncRuns.delete(runId);
+        if (!wasTracked) return;
         const providerTurnId = tracked.turn.providerTurn.id;
         for (const other of piAsyncRuns.values()) {
           if (other.turn.providerTurn.id === providerTurnId) return;
@@ -1702,23 +1833,256 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         });
       });
 
-      const updateAsyncSubagents = Effect.fnUntraced(function* (event: PiRpcRecord) {
+      const updateAsyncRun = Effect.fnUntraced(function* (
+        runId: string,
+        tracked: {
+          readonly turn: ActivePiTurn;
+          readonly toolCallId: string;
+          readonly source: "subagent-async" | "t3-subagents";
+          readonly allowPendingSessionFile: boolean;
+          readonly emitted: Map<string, string>;
+          readonly activeChildren: Map<
+            string,
+            { readonly agent: string; readonly task: string; readonly model: string | null }
+          >;
+        },
+        run: unknown,
+      ) {
+        const children = recordField(run, "children");
+        let childrenSettled = true;
+        for (const child of Array.isArray(children) ? children : []) {
+          const id = recordString(child, "id");
+          const agent = recordString(child, "agent");
+          const status = piAsyncSubagentStatus(recordString(child, "state"));
+          const kind = recordString(child, "kind");
+          if (
+            tracked.source === "subagent-async"
+              ? kind !== "step"
+              : kind !== undefined && kind !== "step"
+          ) {
+            continue;
+          }
+          if (id === undefined || agent === undefined || status === undefined) continue;
+          const model = recordString(child, "model") ?? null;
+          const prompt = recordString(child, "prompt") ?? recordString(child, "task") ?? "";
+          if (isAsyncSubagentActive(status)) {
+            childrenSettled = false;
+            tracked.activeChildren.set(id, { agent, task: prompt, model });
+          } else {
+            tracked.activeChildren.delete(id);
+          }
+          const progressText = recordString(child, "progress");
+          const resultText = recordString(child, "result");
+          const sessionFile = recordString(child, "sessionFile");
+          const key = `${status}:${model}:${progressText ?? ""}:${resultText ?? ""}:${sessionFile ?? ""}`;
+          if (tracked.emitted.get(id) === key) continue;
+          tracked.emitted.set(id, key);
+          yield* emitSubagent(tracked.turn, tracked.toolCallId, id, {
+            agent,
+            task: prompt,
+            model,
+            status,
+            progress:
+              progressText !== undefined && progressText.length > 0
+                ? progressText.slice(0, 200)
+                : undefined,
+            result:
+              resultText !== undefined && resultText.length > 0
+                ? resultText.slice(0, 10_000)
+                : null,
+            sessionFile,
+            allowPendingSessionFile: tracked.allowPendingSessionFile,
+          });
+        }
+        const runStatus = piAsyncSubagentStatus(recordString(run, "state"));
+        if (runStatus === undefined || isAsyncSubagentActive(runStatus)) return;
+        // pi-subagents can settle the run one snapshot before its last step.
+        if (!childrenSettled) return;
+        yield* finishTrackedAsyncRun(
+          runId,
+          tracked,
+          runStatus === "interrupted"
+            ? "interrupted"
+            : runStatus === "failed"
+              ? "failed"
+              : "completed",
+        );
+      });
+
+      const updateAsyncSubagents = Effect.fnUntraced(function* (
+        event: PiRpcRecord,
+        autoRegister: boolean,
+      ) {
+        const lines = recordField(event, "widgetLines");
+        const seenWidgetRunIds = new Set<string>();
+        let sawSnapshot = false;
+        if (Array.isArray(lines)) {
+          for (const line of lines) {
+            if (typeof line !== "string") continue;
+            const prefix = line.startsWith(PI_SUBAGENT_ASYNC_PREFIX)
+              ? PI_SUBAGENT_ASYNC_PREFIX
+              : line.startsWith(PI_T3_SUBAGENTS_PREFIX)
+                ? PI_T3_SUBAGENTS_PREFIX
+                : undefined;
+            if (prefix === undefined) continue;
+            const snapshot = Option.getOrUndefined(decodePiJson(line.slice(prefix.length)));
+            const runs = recordField(snapshot, "runs");
+            if (!Array.isArray(runs)) continue;
+            sawSnapshot = true;
+            if (!autoRegister) latestAsyncSnapshotRuns = runs;
+            for (const run of runs) {
+              const runId = recordString(run, "id");
+              if (runId === undefined) continue;
+              seenWidgetRunIds.add(runId);
+              let tracked = piAsyncRuns.get(runId);
+              if (tracked === undefined && autoRegister && !settledAsyncRunIds.has(runId)) {
+                const anchorTurn = threadState?.activeTurn ?? null;
+                const runStatus = piAsyncSubagentStatus(recordString(run, "state"));
+                if (anchorTurn === null || runStatus === undefined) continue;
+                tracked = {
+                  turn: anchorTurn,
+                  toolCallId: `widget:${runId}`,
+                  source: "t3-subagents",
+                  allowPendingSessionFile: true,
+                  emitted: new Map<string, string>(),
+                  activeChildren: new Map<
+                    string,
+                    { readonly agent: string; readonly task: string; readonly model: string | null }
+                  >(),
+                };
+                if (isAsyncSubagentActive(runStatus)) {
+                  piAsyncRuns.set(runId, tracked);
+                  yield* emit({
+                    type: "background_work.updated",
+                    driver: PI_PROVIDER,
+                    providerTurnId: anchorTurn.providerTurn.id,
+                    pending: true,
+                  });
+                }
+              }
+              if (tracked === undefined) continue;
+              yield* updateAsyncRun(runId, tracked, run);
+            }
+          }
+        }
+        // Clearing the t3-subagents widget or dropping a run from its snapshot settles it so pending work never sticks.
+        if (autoRegister && (sawSnapshot || !Array.isArray(lines) || lines.length === 0)) {
+          const vanished = [...piAsyncRuns.entries()].filter(
+            ([runId, entry]) => entry.source === "t3-subagents" && !seenWidgetRunIds.has(runId),
+          );
+          for (const [runId, entry] of vanished) {
+            yield* finishTrackedAsyncRun(runId, entry, "completed");
+          }
+        }
+      });
+
+      const updateTodoWidget = Effect.fnUntraced(function* (event: PiRpcRecord) {
+        const turn = threadState?.activeTurn ?? null;
+        if (turn === null) return;
         const lines = recordField(event, "widgetLines");
         if (!Array.isArray(lines)) return;
         for (const line of lines) {
-          if (typeof line !== "string" || !line.startsWith(PI_SUBAGENT_ASYNC_PREFIX)) continue;
-          const snapshot = Option.getOrUndefined(
-            decodePiJson(line.slice(PI_SUBAGENT_ASYNC_PREFIX.length)),
-          );
-          const runs = recordField(snapshot, "runs");
-          if (!Array.isArray(runs)) continue;
-          latestAsyncSnapshotRuns = runs;
-          for (const run of runs) {
-            const runId = recordString(run, "id");
-            const tracked = runId === undefined ? undefined : piAsyncRuns.get(runId);
-            if (runId === undefined || tracked === undefined) continue;
-            yield* updateAsyncRun(runId, tracked, run);
+          if (typeof line !== "string") continue;
+          const prefix = PI_T3_TODO_PREFIXES.find((candidate) => line.startsWith(candidate));
+          if (prefix === undefined) continue;
+          const snapshot = Option.getOrUndefined(decodePiJson(line.slice(prefix.length)));
+          const rawSteps = recordField(snapshot, "steps");
+          if (!Array.isArray(rawSteps)) continue;
+          const steps: Array<OrchestrationV2PlanStep> = [];
+          for (const [index, entry] of rawSteps.entries()) {
+            const text = (recordString(entry, "text") ?? recordString(entry, "step"))?.trim();
+            const rawStatus = recordString(entry, "status");
+            const status: OrchestrationV2PlanStep["status"] | undefined =
+              rawStatus === "completed" || rawStatus === "running" || rawStatus === "pending"
+                ? rawStatus
+                : rawStatus === "in_progress"
+                  ? "running"
+                  : undefined;
+            if (text === undefined || text.length === 0 || status === undefined) continue;
+            const id = recordString(entry, "id")?.trim() || `step-${index + 1}`;
+            steps.push({ id, text, status });
           }
+          if (steps.length === 0) continue;
+          const widgetTodoId = recordString(snapshot, "id") ?? "default";
+          const explanation = recordString(snapshot, "explanation");
+          const signature = `${widgetTodoId}\0${explanation ?? ""}\0${steps.map((item) => `${item.id}:${item.status}:${item.text}`).join("\0")}`;
+          const previousForThread = latestTodoPlans.get(turn.turnInput.threadId);
+          if (previousForThread?.signature === signature) continue;
+          const updatedAt = yield* DateTime.now;
+          const planKey = `${turn.turnInput.threadId}:${turn.providerTurn.id}:${widgetTodoId}`;
+          const existingPlanId = todoPlanIds.get(planKey);
+          const planId =
+            existingPlanId ??
+            (yield* idAllocator.allocate.plan({
+              threadId: turn.turnInput.threadId,
+              runId: turn.turnInput.runId,
+              driver: PI_PROVIDER,
+            }));
+          todoPlanIds.set(planKey, planId);
+          const nativeItemId = `todo_list:${planKey}`;
+          const nodeId = idAllocator.derive.nodeFromProviderItem({
+            driver: PI_PROVIDER,
+            nativeItemId,
+          });
+          const todoStatus = steps.every((item) => item.status === "completed")
+            ? "completed"
+            : "active";
+          const plan: OrchestrationV2PlanArtifact = {
+            id: planId,
+            threadId: turn.turnInput.threadId,
+            runId: turn.turnInput.runId,
+            nodeId,
+            kind: "todo_list",
+            status: todoStatus,
+            steps,
+            ...(explanation !== undefined && explanation.length > 0 ? { explanation } : {}),
+          };
+          const node: OrchestrationV2ExecutionNode = {
+            id: nodeId,
+            threadId: turn.turnInput.threadId,
+            runId: turn.turnInput.runId,
+            parentNodeId: turn.turnInput.rootNodeId,
+            rootNodeId: turn.turnInput.rootNodeId,
+            kind: "todo_list",
+            status: "completed",
+            countsForRun: false,
+            providerThreadId: turn.turnInput.providerThread.id,
+            providerTurnId: turn.providerTurn.id,
+            nativeItemRef: providerRef(nativeItemId),
+            runtimeRequestId: null,
+            checkpointScopeId: null,
+            startedAt: updatedAt,
+            completedAt: updatedAt,
+          };
+          const turnItem: OrchestrationV2TurnItem = {
+            ...baseItemFields(turn, nativeItemId, updatedAt, updatedAt),
+            status: "completed",
+            title: null,
+            completedAt: updatedAt,
+            type: "todo_list",
+            planId,
+            steps,
+            ...(explanation !== undefined && explanation.length > 0 ? { explanation } : {}),
+          };
+          const previousPlan = previousForThread?.plan;
+          latestTodoPlans.set(turn.turnInput.threadId, { plan, signature });
+          yield* Effect.all(
+            [
+              ...(previousPlan !== undefined && previousPlan.id !== plan.id
+                ? [
+                    emit({
+                      type: "plan.updated",
+                      driver: PI_PROVIDER,
+                      plan: { ...previousPlan, status: "superseded" },
+                    }),
+                  ]
+                : []),
+              emit({ type: "node.updated", driver: PI_PROVIDER, node }),
+              emit({ type: "plan.updated", driver: PI_PROVIDER, plan }),
+              emit({ type: "turn_item.updated", driver: PI_PROVIDER, turnItem }),
+            ],
+            { discard: true },
+          );
         }
       });
 
@@ -1846,9 +2210,16 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           );
           return;
         }
-        if (method === "setWidget" && recordString(event, "widgetKey") === "subagent-async") {
-          yield* updateAsyncSubagents(event);
-          return;
+        if (method === "setWidget") {
+          const widgetKey = recordString(event, "widgetKey");
+          if (widgetKey === "subagent-async" || widgetKey === PI_T3_SUBAGENTS_WIDGET) {
+            yield* updateAsyncSubagents(event, widgetKey === PI_T3_SUBAGENTS_WIDGET);
+            return;
+          }
+          if (widgetKey === PI_T3_TODO_WIDGET || widgetKey === "todo-list") {
+            yield* updateTodoWidget(event);
+            return;
+          }
         }
         if (
           method !== "select" &&
@@ -3282,7 +3653,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 "Cannot switch Pi threads while native work is awaiting a turn",
               );
             }
-            threadState = { providerThread, activeTurn: null, supersededSessionFiles: new Set() };
+            threadState = {
+              providerThread,
+              activeTurn: null,
+              supersededSessionFiles: new Set(),
+            };
           }
           const baselineEntries = yield* request({ type: "get_entries" }).pipe(
             Effect.orElseSucceed(() => undefined),

@@ -2889,6 +2889,314 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect(
+    "tails t3-subagents sessionFile into a clickable child thread and holds background work",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped();
+        const sessionFile = `${dir}/delegate-review.jsonl`;
+        const fake = yield* makeFakePi;
+        const { runtime, takeEvent } = yield* openRuntime(fake);
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        yield* startTurn(runtime, providerThread);
+        yield* fake.takeRequest("prompt");
+        yield* fake.emit({ type: "agent_start" });
+
+        yield* fs.writeFileString(
+          sessionFile,
+          [
+            JSON.stringify({ type: "session", id: "child-1" }),
+            JSON.stringify({
+              type: "message",
+              id: "m1",
+              message: { role: "user", content: [{ type: "text", text: "audit the patch" }] },
+            }),
+            JSON.stringify({
+              type: "message",
+              id: "m2",
+              message: {
+                role: "assistant",
+                content: [
+                  { type: "thinking", thinking: "checking edge cases" },
+                  { type: "toolCall", id: "tc1", name: "read", arguments: { path: "a.ts" } },
+                ],
+              },
+            }),
+          ].join("\n") + "\n",
+        );
+
+        const emitSubagents = (state: string, childState: string, result?: string) =>
+          fake.emit({
+            type: "extension_ui_request",
+            id: `sub-${state}-${childState}`,
+            method: "setWidget",
+            widgetKey: "t3-subagents",
+            widgetLines: [
+              `T3_SUBAGENTS_JSON:${JSON.stringify({
+                runs: [
+                  {
+                    id: "wave-1",
+                    state,
+                    children: [
+                      {
+                        id: "delegate-review",
+                        agent: "delegate-review",
+                        state: childState,
+                        model: "anthropic/claude-sonnet-4",
+                        prompt: "audit the patch",
+                        sessionFile,
+                        ...(result === undefined ? {} : { result }),
+                      },
+                    ],
+                  },
+                ],
+              })}`,
+            ],
+          });
+
+        yield* emitSubagents("running", "running");
+
+        const created = yield* takeEvent((event) => event.type === "app_thread.created");
+        if (created.type !== "app_thread.created") {
+          return assert.fail(`Expected app_thread.created, got ${created.type}`);
+        }
+        const childThreadId = created.appThread.id;
+        assert.equal(created.appThread.lineage.parentThreadId, THREAD_ID);
+        assert.equal(created.appThread.lineage.relationshipToParent, "subagent");
+
+        const subagentRunning = yield* takeEvent(
+          (event) =>
+            event.type === "subagent.updated" &&
+            event.subagent.childThreadId === childThreadId &&
+            event.subagent.status === "running",
+        );
+        assert.isTrue(subagentRunning.type === "subagent.updated");
+        assert.isTrue(yield* runtime.hasPendingBackgroundWork!);
+        assert.isTrue(
+          yield* runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+            includeSubagents: true,
+          }),
+        );
+
+        const toolStart = yield* takeEvent(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.threadId === childThreadId &&
+            event.turnItem.type === "dynamic_tool" &&
+            event.turnItem.status === "running",
+        );
+        assert.isTrue(
+          toolStart.type === "turn_item.updated" &&
+            toolStart.turnItem.type === "dynamic_tool" &&
+            toolStart.turnItem.toolName === "read",
+        );
+
+        // Append final tool result + assistant verdict, then settle the run.
+        const prior = yield* fs.readFileString(sessionFile);
+        yield* fs.writeFileString(
+          sessionFile,
+          prior +
+            [
+              JSON.stringify({
+                type: "message",
+                id: "m3",
+                message: {
+                  role: "toolResult",
+                  toolCallId: "tc1",
+                  toolName: "read",
+                  isError: false,
+                  content: [{ type: "text", text: "export const ok = true;" }],
+                },
+              }),
+              JSON.stringify({
+                type: "message",
+                id: "m4",
+                message: {
+                  role: "assistant",
+                  content: [{ type: "text", text: "VERDICT: CONFIRMED" }],
+                },
+              }),
+            ].join("\n") +
+            "\n",
+        );
+
+        yield* emitSubagents("complete", "complete", "VERDICT: CONFIRMED");
+
+        const childReply = yield* takeEvent(
+          (event) =>
+            event.type === "message.updated" &&
+            event.message.threadId === childThreadId &&
+            event.message.role === "assistant" &&
+            event.message.text === "VERDICT: CONFIRMED",
+        );
+        assert.isTrue(childReply.type === "message.updated");
+
+        const pendingFalse = yield* takeEvent(
+          (event) => event.type === "background_work.updated" && event.pending === false,
+        );
+        assert.isTrue(pendingFalse.type === "background_work.updated");
+        assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+
+        // A subagent that aborts mid-tool-call (or whose widget is cleared) settles its open tool call.
+        const abortedFile = `${dir}/delegate-aborted.jsonl`;
+        yield* fs.writeFileString(
+          abortedFile,
+          JSON.stringify({
+            type: "message",
+            id: "a1",
+            message: {
+              role: "assistant",
+              content: [
+                { type: "toolCall", id: "tc-open", name: "bash", arguments: { cmd: "sleep 9" } },
+              ],
+            },
+          }) + "\n",
+        );
+        yield* fake.emit({
+          type: "extension_ui_request",
+          id: "sub-abort-start",
+          method: "setWidget",
+          widgetKey: "t3-subagents",
+          widgetLines: [
+            `T3_SUBAGENTS_JSON:${JSON.stringify({
+              runs: [
+                {
+                  id: "wave-2",
+                  state: "running",
+                  children: [
+                    {
+                      id: "delegate-aborted",
+                      agent: "delegate-aborted",
+                      state: "running",
+                      sessionFile: abortedFile,
+                    },
+                  ],
+                },
+              ],
+            })}`,
+          ],
+        });
+        const abortedThread = yield* takeEvent((event) => event.type === "app_thread.created");
+        if (abortedThread.type !== "app_thread.created") {
+          return assert.fail("Expected app_thread.created for aborted delegate");
+        }
+        yield* takeEvent(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.threadId === abortedThread.appThread.id &&
+            event.turnItem.type === "dynamic_tool" &&
+            event.turnItem.status === "running",
+        );
+        // Clearing the widget must settle the open tool call and release pending background work.
+        yield* fake.emit({
+          type: "extension_ui_request",
+          id: "sub-abort-clear",
+          method: "setWidget",
+          widgetKey: "t3-subagents",
+          widgetLines: [],
+        });
+        let sawSettledParentSubagent = false;
+        let sawSettledChildTool = false;
+        yield* takeEvent((event) => {
+          if (
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "subagent" &&
+            event.turnItem.childThreadId === abortedThread.appThread.id &&
+            event.turnItem.status === "completed"
+          ) {
+            sawSettledParentSubagent = true;
+          }
+          if (
+            event.type === "turn_item.updated" &&
+            event.turnItem.threadId === abortedThread.appThread.id &&
+            event.turnItem.type === "dynamic_tool" &&
+            event.turnItem.status === "failed"
+          ) {
+            sawSettledChildTool = true;
+          }
+          return event.type === "background_work.updated" && event.pending === false;
+        });
+        assert.isTrue(sawSettledParentSubagent);
+        assert.isTrue(sawSettledChildTool);
+        assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("projects t3-todo widget snapshots into todo_list plans and deduplicates repeats", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread);
+      yield* fake.takeRequest("prompt");
+      yield* fake.emit({ type: "agent_start" });
+
+      const emitTodo = (
+        id: string,
+        steps: ReadonlyArray<{ readonly step: string; readonly status: string }>,
+      ) =>
+        fake.emit({
+          type: "extension_ui_request",
+          id: `todo-${id}-${steps.map((s) => s.status).join(",")}`,
+          method: "setWidget",
+          widgetKey: "t3-todo",
+          widgetLines: [
+            `T3_TODO_JSON:${JSON.stringify({
+              id,
+              explanation: "mu:feature-x",
+              steps,
+            })}`,
+          ],
+        });
+
+      yield* emitTodo("ws-1", [
+        { step: "Build tailer", status: "in_progress" },
+        { step: "Run review", status: "pending" },
+      ]);
+      // Identical repeat must not emit a duplicate plan update.
+      yield* emitTodo("ws-1", [
+        { step: "Build tailer", status: "in_progress" },
+        { step: "Run review", status: "pending" },
+      ]);
+      yield* emitTodo("ws-1", [
+        { step: "Build tailer", status: "completed" },
+        { step: "Run review", status: "completed" },
+      ]);
+
+      const planEvents: Array<{
+        readonly id: string;
+        readonly status: string;
+        readonly firstStepStatus: string | undefined;
+      }> = [];
+      yield* takeEvent((event) => {
+        if (event.type === "plan.updated") {
+          planEvents.push({
+            id: event.plan.id,
+            status: event.plan.status,
+            firstStepStatus:
+              event.plan.kind === "todo_list" ? event.plan.steps[0]?.status : undefined,
+          });
+          return event.plan.status === "completed";
+        }
+        return false;
+      });
+      assert.equal(planEvents.length, 2);
+      assert.equal(planEvents[0]?.status, "active");
+      assert.equal(planEvents[0]?.firstStepStatus, "running");
+      assert.equal(planEvents[1]?.status, "completed");
+      assert.equal(planEvents[1]?.id, planEvents[0]?.id);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("persists edit patches and write content on file change items", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
